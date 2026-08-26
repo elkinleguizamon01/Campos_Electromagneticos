@@ -2,9 +2,6 @@
 
 Simulador electrostático interactivo en 3D, escrito en Python con Tkinter y Matplotlib. Permite colocar cargas puntuales en el espacio, calcular las fuerzas de Coulomb entre ellas, el campo eléctrico en cualquier punto, y visualizar las **líneas de flujo del campo** que emanan de una carga seleccionada.
 
-![Python](https://img.shields.io/badge/Python-3.8%2B-blue)
-![License](https://img.shields.io/badge/license-MIT-green)
-
 ## Características
 
 - **Cargas puntuales 3D** — agrega cargas indicando su valor (C) y posición (x, y, z), o cárgalas desde un archivo de texto.
@@ -31,7 +28,7 @@ Simulador electrostático interactivo en 3D, escrito en Python con Tkinter y Mat
 ## Uso
 
 ```bash
-python simulador_cargas.py
+python F_part.py
 ```
 
 Al abrir, se carga un ejemplo con tres cargas de muestra. Desde el panel izquierdo puedes:
@@ -88,6 +85,4 @@ simulador_cargas.py
 - El sistema no simula dinámica temporal (las cargas son estáticas); solo se anima la representación visual.
 - Pensado para un número moderado de cargas (decenas); con muchas cargas el trazado de líneas de flujo puede volverse lento.
 
-## Licencia
 
-MIT — libre para usar, modificar y distribuir.
