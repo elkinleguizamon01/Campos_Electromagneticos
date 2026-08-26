@@ -5,7 +5,9 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 import math
 import numpy as np
-from mpl_toolkits.mplot3d import Axes3D
+from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
+import time
+import random
 
 class Carga:
     """Clase para representar una carga eléctrica"""
@@ -13,39 +15,54 @@ class Carga:
         self.carga = float(carga)
         self.posicion = [float(x), float(y), float(z)]
         self.fuerza = [0, 0, 0]
-    
+
     def __str__(self):
         return f"{self.carga:.2e} C en ({self.posicion[0]:.2f}, {self.posicion[1]:.2f}, {self.posicion[2]:.2f})"
 
 class CalculadorFuerzas:
-    """Calcula fuerzas y campos eléctricos"""
+    """Calcula fuerzas y campos eléctricos optimizado"""
     def __init__(self):
         self.k_e = 8.99e9
-        
+        self.cache_campo = {}
+        self.cache_fuerza = {}
+
     def calcular_fuerza(self, q1, q2, r1, r2):
+        key = (q1, q2, tuple(r1), tuple(r2))
+        if key in self.cache_fuerza:
+            return self.cache_fuerza[key]
+
         r = [r2[i] - r1[i] for i in range(3)]
         distancia = math.sqrt(sum(d**2 for d in r))
         if distancia < 1e-10:
             return [0, 0, 0]
         magnitud = self.k_e * q1 * q2 / distancia**2
-        return [magnitud * r[i] / distancia for i in range(3)]
-    
+        resultado = [magnitud * r[i] / distancia for i in range(3)]
+        self.cache_fuerza[key] = resultado
+        return resultado
+
     def calcular_fuerza_total(self, cargas, indice):
         fuerza_total = [0, 0, 0]
         q1 = cargas[indice].carga
         r1 = cargas[indice].posicion
-        
+
         for i, carga in enumerate(cargas):
             if i != indice:
                 q2 = carga.carga
                 r2 = carga.posicion
                 fuerza = self.calcular_fuerza(q1, q2, r1, r2)
                 fuerza_total = [fuerza_total[j] + fuerza[j] for j in range(3)]
-        
+
         cargas[indice].fuerza = fuerza_total
         return fuerza_total
-    
+
     def calcular_campo_electrico(self, cargas, punto):
+        key = (tuple(c.carga for c in cargas),
+               tuple(tuple(c.posicion) for c in cargas),
+               tuple(punto))
+
+        if key in self.cache_campo:
+            return self.cache_campo[key]
+
         campo = [0, 0, 0]
         for carga in cargas:
             r = [punto[i] - carga.posicion[i] for i in range(3)]
@@ -54,605 +71,460 @@ class CalculadorFuerzas:
                 continue
             magnitud = self.k_e * carga.carga / distancia**2
             campo = [campo[i] + magnitud * r[i] / distancia for i in range(3)]
+
+        self.cache_campo[key] = campo
         return campo
 
+    def limpiar_cache(self):
+        self.cache_campo.clear()
+        self.cache_fuerza.clear()
+
+    def calcular_linea_campo(self, cargas, punto_inicial, carga_origen, n_pasos=80, paso=0.06):
+        """Traza una línea de flujo del campo eléctrico partiendo de 'carga_origen'."""
+        puntos = [punto_inicial.copy()]
+        punto_actual = punto_inicial.copy()
+        direccion = 1.0 if carga_origen.carga >= 0 else -1.0
+
+        for _ in range(n_pasos):
+            campo = self.calcular_campo_electrico(cargas, punto_actual)
+            magnitud = math.sqrt(sum(c**2 for c in campo))
+
+            if magnitud < 1e-10:
+                break
+
+            paso_vector = [direccion * campo[i] / magnitud * paso for i in range(3)]
+            punto_actual = [punto_actual[i] + paso_vector[i] for i in range(3)]
+
+            cerca = False
+            for carga in cargas:
+                if carga is not carga_origen:
+                    r = [punto_actual[i] - carga.posicion[i] for i in range(3)]
+                    distancia = math.sqrt(sum(d**2 for d in r))
+                    if distancia < 0.2:
+                        cerca = True
+                        break
+
+            if cerca:
+                puntos.append(punto_actual.copy())
+                break
+
+            puntos.append(punto_actual.copy())
+
+        return puntos
+
 class SimuladorCargasGUI:
+    # Parámetros de trazado de líneas de flujo por nivel de calidad:
+    PARAMETROS_CALIDAD = {
+        "Baja":  (6,  50, 0.08),
+        "Media": (10, 70, 0.06),
+        "Alta":  (14, 90, 0.045),
+    }
+
     def __init__(self, root):
         self.root = root
-        self.root.title("Simulador Electrostático - Fuerzas y Campo Eléctrico")
+        self.root.title("Simulador Electrostático 3D - Líneas de Flujo")
         self.root.geometry("1600x950")
         self.root.configure(bg='#1a1a2e')
-        
+
         # Variables
         self.cargas = []
         self.calculador = CalculadorFuerzas()
-        
+        self.lineas_flujo = []
+        self.carga_seleccionada = None
+        self.frame_count = 0
+        self._autoescalar_vista = True
+
         # Variables de control de visualización
-        self.mostrar_fuerzas = tk.BooleanVar(value=True)
-        self.mostrar_campo = tk.BooleanVar(value=True)
+        self.mostrar_fuerzas = tk.BooleanVar(value=False)
+        self.mostrar_campo = tk.BooleanVar(value=False)
         self.mostrar_etiquetas = tk.BooleanVar(value=True)
+        self.mostrar_lineas_flujo = tk.BooleanVar(value=True)
+        self.animacion_activa = tk.BooleanVar(value=True)
         self.escala_fuerzas = tk.DoubleVar(value=0.5)
         self.escala_campo = tk.DoubleVar(value=0.3)
-        
+        self.velocidad_animacion = tk.DoubleVar(value=1.0)
+        self.num_lineas = tk.IntVar(value=10)
+        self.calidad_grafica = tk.StringVar(value="Alta")
+        self.densidad_campo = tk.IntVar(value=4)  # Nueva variable para densidad del campo
+
         # Variables de entrada
         self.carga_entrada = tk.StringVar(value="1e-6")
         self.pos_x_entrada = tk.StringVar(value="0")
         self.pos_y_entrada = tk.StringVar(value="0")
         self.pos_z_entrada = tk.StringVar(value="0")
-        
+
         # Crear interfaz
         self.crear_widgets()
-        
-        # Crear figura para gráficas
-        self.fig = Figure(figsize=(12, 8), facecolor='#1a1a2e')
-        self.fig.subplots_adjust(hspace=0.3, wspace=0.3)
-        
-        # Gráfica principal 3D
-        self.ax1 = self.fig.add_subplot(121, projection='3d')
+
+        # Crear figura para gráfica 3D
+        self.fig = Figure(figsize=(14, 9), facecolor='#1a1a2e', dpi=80)
+
+        self.ax1 = self.fig.add_subplot(111, projection='3d')
         self.ax1.set_facecolor('#1a1a2e')
-        self.ax1.set_title('Visualización 3D - Cargas, Fuerzas y Campo', 
-                          fontsize=12, fontweight='bold', color='white')
-        self.ax1.set_xlabel('X (m)', color='white')
-        self.ax1.set_ylabel('Y (m)', color='white')
-        self.ax1.set_zlabel('Z (m)', color='white')
-        self.ax1.tick_params(colors='white')
-        
-        # Gráfica de fuerzas (barras)
-        self.ax2 = self.fig.add_subplot(222)
-        self.ax2.set_facecolor('#1a1a2e')
-        self.ax2.set_title('Magnitud de Fuerzas sobre cada carga', 
-                          fontsize=11, fontweight='bold', color='white')
-        self.ax2.set_xlabel('Carga #', color='white')
-        self.ax2.set_ylabel('|F| (N)', color='white')
-        self.ax2.tick_params(colors='white')
-        self.ax2.grid(True, alpha=0.2)
-        
-        # Gráfica de energía potencial
-        self.ax3 = self.fig.add_subplot(224)
-        self.ax3.set_facecolor('#1a1a2e')
-        self.ax3.set_title('Energía Potencial del Sistema', 
-                          fontsize=11, fontweight='bold', color='white')
-        self.ax3.set_xlabel('Carga #', color='white')
-        self.ax3.set_ylabel('Energía (J)', color='white')
-        self.ax3.tick_params(colors='white')
-        self.ax3.grid(True, alpha=0.2)
-        
+        self.ax1.set_title('Visualización 3D - Líneas de Flujo del Campo Eléctrico',
+                          fontsize=14, fontweight='bold', color='white', pad=20)
+        self.ax1.set_xlabel('X (m)', color='white', fontsize=11)
+        self.ax1.set_ylabel('Y (m)', color='white', fontsize=11)
+        self.ax1.set_zlabel('Z (m)', color='white', fontsize=11)
+        self.ax1.tick_params(colors='white', labelsize=10)
+
         # Canvas
         self.canvas = FigureCanvasTkAgg(self.fig, master=self.panel_graficas)
         self.canvas.draw()
         self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
-        
+
+        # Conectar eventos de mouse
+        self.canvas.mpl_connect('scroll_event', self.on_scroll)
+
         # Cargar ejemplo inicial
         self.cargar_ejemplo_inicial()
-        
+        self.resetear_vista()
+
+        # Iniciar animación
+        self.animar()
+
     def cargar_ejemplo_inicial(self):
-        """Carga un ejemplo para mostrar"""
         ejemplo = [
             (3e-6, 0, 0, 0),
-            (-2e-6, 2, 0, 0),
-            (1e-6, 0, 2, 0),
-            (-1e-6, 0, 0, 2)
+            (-2e-6, 3, 0, 0),
+            (1e-6, 0, 3, 0),
+            (-1e-6, 0, 0, 3)  # Carga adicional en 3D
         ]
-        
+
         for carga, x, y, z in ejemplo:
             nueva_carga = Carga(carga, x, y, z)
             self.cargas.append(nueva_carga)
             self.lista_cargas.insert(tk.END, f"{carga:.2e}  ({x:.2f}, {y:.2f}, {z:.2f})")
-        
+
         self.calcular_todas_fuerzas()
+        self.actualizar_lista_selector()
+        self.generar_lineas_flujo()
         self.actualizar_grafica()
         self.actualizar_info()
-        
+
+    def actualizar_lista_selector(self, seleccionar_ultima=False):
+        self.selector_carga['values'] = [f"Carga {i+1}: {c.carga:.2e} C" for i, c in enumerate(self.cargas)]
+        if self.cargas:
+            indice = len(self.cargas) - 1 if seleccionar_ultima else 0
+            self.selector_carga.current(indice)
+            self.carga_seleccionada = self.cargas[indice]
+        else:
+            self.selector_carga.set('')
+            self.carga_seleccionada = None
+
+    def on_scroll(self, event):
+        if event.inaxes == self.ax1:
+            xlim = self.ax1.get_xlim()
+            ylim = self.ax1.get_ylim()
+            zlim = self.ax1.get_zlim()
+
+            x_center = (xlim[0] + xlim[1]) / 2
+            y_center = (ylim[0] + ylim[1]) / 2
+            z_center = (zlim[0] + zlim[1]) / 2
+
+            if event.button == 'up':
+                factor = 0.9
+            else:
+                factor = 1.1
+
+            x_range = (xlim[1] - xlim[0]) * factor / 2
+            y_range = (ylim[1] - ylim[0]) * factor / 2
+            z_range = (zlim[1] - zlim[0]) * factor / 2
+
+            self.ax1.set_xlim([x_center - x_range, x_center + x_range])
+            self.ax1.set_ylim([y_center - y_range, y_center + y_range])
+            self.ax1.set_zlim([z_center - z_range, z_center + z_range])
+
+            self._autoescalar_vista = False
+            self.canvas.draw_idle()
+
     def crear_widgets(self):
         # Frame principal
         main_frame = ttk.Frame(self.root)
         main_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
-        
-        # Panel izquierdo
-        panel_control = ttk.LabelFrame(main_frame, text="CONTROLES", padding=10)
-        panel_control.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10), ipadx=5)
-        
+
+        # Panel izquierdo con scrollbar
+        panel_container = ttk.Frame(main_frame)
+        panel_container.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
+
+        # Crear canvas y scrollbar para el panel izquierdo
+        canvas_panel = tk.Canvas(panel_container, bg='#1a1a2e', highlightthickness=0)
+        scrollbar = ttk.Scrollbar(panel_container, orient="vertical", command=canvas_panel.yview)
+
+        # Frame que contendrá todos los controles (dentro del canvas)
+        self.panel_control = ttk.Frame(canvas_panel)
+        self.panel_control.bind(
+            "<Configure>",
+            lambda e: canvas_panel.configure(scrollregion=canvas_panel.bbox("all"))
+        )
+
+        # Crear ventana dentro del canvas
+        canvas_panel.create_window((0, 0), window=self.panel_control, anchor="nw", width=280)
+        canvas_panel.configure(yscrollcommand=scrollbar.set)
+
+        # Empaquetar canvas y scrollbar
+        canvas_panel.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        # Configurar eventos de scroll
+        def _on_mousewheel(event):
+            if str(event.widget).startswith(str(panel_container)):
+                canvas_panel.yview_scroll(int(-1*(event.delta/120)), "units")
+
+        canvas_panel.bind_all("<MouseWheel>", _on_mousewheel)
+
+        # ===== CONTENIDO DEL PANEL =====
+
         # ===== SECCIÓN 1: AGREGAR CARGAS =====
-        frame1 = ttk.LabelFrame(panel_control, text="Agregar Carga", padding=10)
-        frame1.pack(fill=tk.X, pady=(0, 10))
-        
+        frame1 = ttk.LabelFrame(self.panel_control, text="Agregar Carga", padding=10)
+        frame1.pack(fill=tk.X, pady=(0, 10), padx=5)
+
         ttk.Label(frame1, text="Carga (C):").grid(row=0, column=0, sticky='w', pady=2)
         ttk.Entry(frame1, textvariable=self.carga_entrada, width=12).grid(row=0, column=1, pady=2)
-        
+
         ttk.Label(frame1, text="X (m):").grid(row=1, column=0, sticky='w', pady=2)
         ttk.Entry(frame1, textvariable=self.pos_x_entrada, width=12).grid(row=1, column=1, pady=2)
-        
+
         ttk.Label(frame1, text="Y (m):").grid(row=2, column=0, sticky='w', pady=2)
         ttk.Entry(frame1, textvariable=self.pos_y_entrada, width=12).grid(row=2, column=1, pady=2)
-        
+
         ttk.Label(frame1, text="Z (m):").grid(row=3, column=0, sticky='w', pady=2)
         ttk.Entry(frame1, textvariable=self.pos_z_entrada, width=12).grid(row=3, column=1, pady=2)
-        
-        ttk.Button(frame1, text="➕ Agregar Carga", 
+
+        ttk.Button(frame1, text="➕ Agregar Carga",
                   command=self.agregar_carga).grid(row=4, column=0, columnspan=2, pady=10)
-        ttk.Label(frame1, text="Ejemplo: 3e-6  1 2 3", 
+        ttk.Label(frame1, text="Ejemplo: 3e-6  1 2 3",
                  font=('Arial', 8), foreground='gray').grid(row=5, column=0, columnspan=2)
-        
-        # ===== SECCIÓN 2: CARGAR ARCHIVO =====
-        frame2 = ttk.LabelFrame(panel_control, text="Cargar desde Archivo", padding=10)
-        frame2.pack(fill=tk.X, pady=(0, 10))
-        
-        ttk.Button(frame2, text="📂 Cargar Archivo", 
-                  command=self.cargar_archivo).pack(fill=tk.X, pady=2)
-        ttk.Button(frame2, text="📝 Ingresar Múltiple", 
-                  command=self.ingresar_multiple).pack(fill=tk.X, pady=2)
-        
-        # ===== SECCIÓN 3: BOTONES DE VISUALIZACIÓN =====
-        frame3 = ttk.LabelFrame(panel_control, text="Visualización", padding=10)
-        frame3.pack(fill=tk.X, pady=(0, 10))
-        
-        # Botones para activar/desactivar
-        btn_frame = ttk.Frame(frame3)
-        btn_frame.pack(fill=tk.X, pady=2)
-        
-        ttk.Button(btn_frame, text="🟢 Fuerzas", 
-                  command=self.toggle_fuerzas).pack(side=tk.LEFT, padx=2, fill=tk.X, expand=True)
-        ttk.Button(btn_frame, text="🟠 Campo", 
-                  command=self.toggle_campo).pack(side=tk.LEFT, padx=2, fill=tk.X, expand=True)
-        
-        btn_frame2 = ttk.Frame(frame3)
-        btn_frame2.pack(fill=tk.X, pady=2)
-        
-        ttk.Button(btn_frame2, text="🏷️ Etiquetas", 
-                  command=self.toggle_etiquetas).pack(side=tk.LEFT, padx=2, fill=tk.X, expand=True)
-        ttk.Button(btn_frame2, text="🔄 Resetear Vista", 
+
+        # ===== SECCIÓN 2: LÍNEAS DE FLUJO =====
+        frame2 = ttk.LabelFrame(self.panel_control, text="Líneas de Flujo", padding=10)
+        frame2.pack(fill=tk.X, pady=(0, 10), padx=5)
+
+        ttk.Label(frame2, text="Carga origen:").pack(anchor='w')
+        self.selector_carga = ttk.Combobox(frame2, state='readonly', width=25)
+        self.selector_carga.pack(fill=tk.X, pady=2)
+        self.selector_carga.bind('<<ComboboxSelected>>', self.cambio_carga_origen)
+
+        ttk.Label(frame2, text="Número de líneas:").pack(anchor='w', pady=(5,0))
+        lineas_scale = ttk.Scale(frame2, from_=4, to=16, orient='horizontal',
+                                variable=self.num_lineas, command=self.actualizar_lineas)
+        lineas_scale.pack(fill=tk.X, pady=2)
+        ttk.Label(frame2, textvariable=self.num_lineas).pack()
+
+        ttk.Button(frame2, text="🔄 Generar Líneas",
+                  command=self.generar_lineas_flujo).pack(fill=tk.X, pady=5)
+
+        # ===== SECCIÓN 3: ANIMACIÓN =====
+        frame3 = ttk.LabelFrame(self.panel_control, text="Animación", padding=10)
+        frame3.pack(fill=tk.X, pady=(0, 10), padx=5)
+
+        ttk.Checkbutton(frame3, text="Activar Animación",
+                       variable=self.animacion_activa).pack(anchor='w')
+
+        ttk.Label(frame3, text="Velocidad:").pack(anchor='w')
+        velocidad_scale = ttk.Scale(frame3, from_=0.1, to=2.0, orient='horizontal',
+                                   variable=self.velocidad_animacion)
+        velocidad_scale.pack(fill=tk.X, pady=2)
+        ttk.Label(frame3, textvariable=self.velocidad_animacion).pack()
+
+        # ===== SECCIÓN 4: CALIDAD =====
+        frame4 = ttk.LabelFrame(self.panel_control, text="Calidad", padding=10)
+        frame4.pack(fill=tk.X, pady=(0, 10), padx=5)
+
+        ttk.Radiobutton(frame4, text="Alta", variable=self.calidad_grafica,
+                       value="Alta", command=self.cambiar_calidad).pack(anchor='w')
+        ttk.Radiobutton(frame4, text="Media", variable=self.calidad_grafica,
+                       value="Media", command=self.cambiar_calidad).pack(anchor='w')
+        ttk.Radiobutton(frame4, text="Baja", variable=self.calidad_grafica,
+                       value="Baja", command=self.cambiar_calidad).pack(anchor='w')
+
+        # ===== SECCIÓN 5: VISUALIZACIÓN =====
+        frame5 = ttk.LabelFrame(self.panel_control, text="Visualización", padding=10)
+        frame5.pack(fill=tk.X, pady=(0, 10), padx=5)
+
+        ttk.Checkbutton(frame5, text="Mostrar Líneas de Flujo",
+                       variable=self.mostrar_lineas_flujo,
+                       command=self.actualizar_grafica).pack(anchor='w')
+        ttk.Checkbutton(frame5, text="Mostrar Fuerzas",
+                       variable=self.mostrar_fuerzas,
+                       command=self.actualizar_grafica).pack(anchor='w')
+        ttk.Checkbutton(frame5, text="Mostrar Campo 3D",
+                       variable=self.mostrar_campo,
+                       command=self.actualizar_grafica).pack(anchor='w')
+        ttk.Checkbutton(frame5, text="Mostrar Etiquetas",
+                       variable=self.mostrar_etiquetas,
+                       command=self.actualizar_grafica).pack(anchor='w')
+
+        # Control de densidad del campo
+        ttk.Label(frame5, text="Densidad campo 3D:").pack(anchor='w', pady=(5,0))
+        densidad_scale = ttk.Scale(frame5, from_=2, to=8, orient='horizontal',
+                                   variable=self.densidad_campo, command=self.actualizar_grafica)
+        densidad_scale.pack(fill=tk.X, pady=2)
+        ttk.Label(frame5, textvariable=self.densidad_campo).pack()
+
+        # Botones de vista
+        btn_vista_frame = ttk.Frame(frame5)
+        btn_vista_frame.pack(fill=tk.X, pady=5)
+        ttk.Button(btn_vista_frame, text="XY", command=lambda: self.cambiar_vista("xy")).pack(side=tk.LEFT, padx=2, fill=tk.X, expand=True)
+        ttk.Button(btn_vista_frame, text="XZ", command=lambda: self.cambiar_vista("xz")).pack(side=tk.LEFT, padx=2, fill=tk.X, expand=True)
+        ttk.Button(btn_vista_frame, text="YZ", command=lambda: self.cambiar_vista("yz")).pack(side=tk.LEFT, padx=2, fill=tk.X, expand=True)
+        ttk.Button(btn_vista_frame, text="3D", command=lambda: self.cambiar_vista("3d")).pack(side=tk.LEFT, padx=2, fill=tk.X, expand=True)
+
+        btn_frame = ttk.Frame(frame5)
+        btn_frame.pack(fill=tk.X, pady=5)
+
+        ttk.Button(btn_frame, text="🔄 Resetear Vista",
                   command=self.resetear_vista).pack(side=tk.LEFT, padx=2, fill=tk.X, expand=True)
-        
-        # ===== SECCIÓN 4: ESCALA DE VECTORES =====
-        frame4 = ttk.LabelFrame(panel_control, text="Escala de Vectores", padding=10)
-        frame4.pack(fill=tk.X, pady=(0, 10))
-        
-        ttk.Label(frame4, text="Fuerzas:").pack(anchor='w')
-        escala_f = ttk.Scale(frame4, from_=0.1, to=2.0, orient='horizontal',
+
+        # ===== SECCIÓN 6: ESCALA =====
+        frame6 = ttk.LabelFrame(self.panel_control, text="Escala", padding=10)
+        frame6.pack(fill=tk.X, pady=(0, 10), padx=5)
+
+        ttk.Label(frame6, text="Fuerzas:").pack(anchor='w')
+        escala_f = ttk.Scale(frame6, from_=0.1, to=2.0, orient='horizontal',
                             variable=self.escala_fuerzas, command=self.actualizar_grafica)
         escala_f.pack(fill=tk.X, pady=2)
-        ttk.Label(frame4, textvariable=self.escala_fuerzas).pack()
-        
-        ttk.Label(frame4, text="Campo:").pack(anchor='w', pady=(5,0))
-        escala_c = ttk.Scale(frame4, from_=0.1, to=2.0, orient='horizontal',
+        ttk.Label(frame6, textvariable=self.escala_fuerzas).pack()
+
+        ttk.Label(frame6, text="Campo:").pack(anchor='w', pady=(5,0))
+        escala_c = ttk.Scale(frame6, from_=0.1, to=2.0, orient='horizontal',
                             variable=self.escala_campo, command=self.actualizar_grafica)
         escala_c.pack(fill=tk.X, pady=2)
-        ttk.Label(frame4, textvariable=self.escala_campo).pack()
-        
-        # ===== SECCIÓN 5: LISTA DE CARGAS =====
-        frame5 = ttk.LabelFrame(panel_control, text="Lista de Cargas", padding=10)
-        frame5.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
-        
-        scroll_frame = ttk.Frame(frame5)
+        ttk.Label(frame6, textvariable=self.escala_campo).pack()
+
+        # ===== SECCIÓN 7: LISTA DE CARGAS =====
+        frame7 = ttk.LabelFrame(self.panel_control, text="Lista de Cargas", padding=10)
+        frame7.pack(fill=tk.X, pady=(0, 10), padx=5)
+
+        scroll_frame = ttk.Frame(frame7)
         scroll_frame.pack(fill=tk.BOTH, expand=True)
-        
-        scrollbar = ttk.Scrollbar(scroll_frame)
-        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-        
-        self.lista_cargas = tk.Listbox(scroll_frame, height=5, yscrollcommand=scrollbar.set,
+
+        scrollbar_lista = ttk.Scrollbar(scroll_frame)
+        scrollbar_lista.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.lista_cargas = tk.Listbox(scroll_frame, height=4, yscrollcommand=scrollbar_lista.set,
                                       font=('Courier', 8), bg='#2d2d44', fg='white')
         self.lista_cargas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        scrollbar.config(command=self.lista_cargas.yview)
-        
-        btn_frame3 = ttk.Frame(frame5)
+        scrollbar_lista.config(command=self.lista_cargas.yview)
+
+        btn_frame3 = ttk.Frame(frame7)
         btn_frame3.pack(fill=tk.X, pady=5)
-        
-        ttk.Button(btn_frame3, text="🗑️ Eliminar", 
+
+        ttk.Button(btn_frame3, text="🗑️ Eliminar",
                   command=self.eliminar_carga).pack(side=tk.LEFT, padx=2, fill=tk.X, expand=True)
-        ttk.Button(btn_frame3, text="🧹 Limpiar", 
+        ttk.Button(btn_frame3, text="🧹 Limpiar",
                   command=self.limpiar_todo).pack(side=tk.LEFT, padx=2, fill=tk.X, expand=True)
-        
-        # ===== SECCIÓN 6: ACCIONES =====
-        frame6 = ttk.LabelFrame(panel_control, text="Acciones", padding=10)
-        frame6.pack(fill=tk.X, pady=(0, 10))
-        
-        ttk.Button(frame6, text="🔍 Calcular Fuerzas", 
+
+        # ===== SECCIÓN 8: ACCIONES =====
+        frame8 = ttk.LabelFrame(self.panel_control, text="Acciones", padding=10)
+        frame8.pack(fill=tk.X, pady=(0, 10), padx=5)
+
+        ttk.Button(frame8, text="📂 Cargar Archivo",
+                  command=self.cargar_archivo).pack(fill=tk.X, pady=2)
+        ttk.Button(frame8, text="🔍 Calcular Fuerzas 3D",
                   command=self.calcular_fuerzas).pack(fill=tk.X, pady=2)
-        ttk.Button(frame6, text="📊 Calcular Campo en Punto", 
+        ttk.Button(frame8, text="📊 Calcular Campo",
                   command=self.calcular_campo).pack(fill=tk.X, pady=2)
-        
-        # ===== SECCIÓN 7: INFORMACIÓN =====
-        frame7 = ttk.LabelFrame(panel_control, text="Información", padding=10)
-        frame7.pack(fill=tk.X, pady=(0, 10))
-        
-        self.info_text = tk.Text(frame7, height=5, width=28, 
+
+        # ===== SECCIÓN 9: INFORMACIÓN =====
+        frame9 = ttk.LabelFrame(self.panel_control, text="Información", padding=10)
+        frame9.pack(fill=tk.X, pady=(0, 10), padx=5)
+
+        self.info_text = tk.Text(frame9, height=4, width=28,
                                 bg='#2d2d44', fg='white', font=('Courier', 8))
         self.info_text.pack(fill=tk.BOTH, expand=True)
-        
-        scroll2 = ttk.Scrollbar(frame7, orient='vertical', command=self.info_text.yview)
-        scroll2.pack(side=tk.RIGHT, fill=tk.Y)
-        self.info_text.configure(yscrollcommand=scroll2.set)
-        
-        # ===== SECCIÓN 8: LEYENDA =====
-        frame8 = ttk.LabelFrame(panel_control, text="Leyenda", padding=10)
-        frame8.pack(fill=tk.X, pady=(0, 10))
-        
+
+        scroll_info = ttk.Scrollbar(frame9, orient='vertical', command=self.info_text.yview)
+        scroll_info.pack(side=tk.RIGHT, fill=tk.Y)
+        self.info_text.configure(yscrollcommand=scroll_info.set)
+
+        # ===== SECCIÓN 10: LEYENDA =====
+        frame10 = ttk.LabelFrame(self.panel_control, text="Leyenda", padding=10)
+        frame10.pack(fill=tk.X, pady=(0, 10), padx=5)
+
         leyenda = """🔵 Carga positiva
 🔴 Carga negativa
-🟢 Vector de fuerza
-🟠 Vector de campo"""
-        ttk.Label(frame8, text=leyenda, font=('Arial', 9)).pack(anchor='w')
-        
-        # Panel derecho - Gráficas
+🟣 Líneas de flujo
+🟠 Campo eléctrico 3D
+🟢 Fuerzas 3D
+🔄 Zoom: Rueda del mouse"""
+        ttk.Label(frame10, text=leyenda, font=('Arial', 9)).pack(anchor='w')
+
+        # Panel derecho - Gráfica 3D
         self.panel_graficas = ttk.Frame(main_frame)
         self.panel_graficas.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
-    
-    def toggle_fuerzas(self):
-        """Activa/Desactiva la visualización de fuerzas"""
-        self.mostrar_fuerzas.set(not self.mostrar_fuerzas.get())
+
+    def cambiar_vista(self, vista):
+        """Cambia la vista de la gráfica 3D"""
+        if vista == "xy":
+            self.ax1.view_init(elev=90, azim=-90)
+        elif vista == "xz":
+            self.ax1.view_init(elev=0, azim=0)
+        elif vista == "yz":
+            self.ax1.view_init(elev=0, azim=90)
+        else:  # 3D
+            self.ax1.view_init(elev=30, azim=45)
+        self._autoescalar_vista = False
+        self.canvas.draw_idle()
+
+    def cambiar_calidad(self):
+        n_lineas, _, _ = self.PARAMETROS_CALIDAD[self.calidad_grafica.get()]
+        self.num_lineas.set(n_lineas)
+        self.generar_lineas_flujo()
+
+    def cambio_carga_origen(self, event):
+        if self.selector_carga.current() >= 0 and self.selector_carga.current() < len(self.cargas):
+            self.carga_seleccionada = self.cargas[self.selector_carga.current()]
+            self.generar_lineas_flujo()
+
+    def actualizar_lineas(self, *args):
+        if self.carga_seleccionada is not None:
+            self.generar_lineas_flujo()
+
+    def generar_lineas_flujo(self):
+        if not self.cargas or self.carga_seleccionada is None:
+            self.lineas_flujo = []
+            self.actualizar_grafica()
+            return
+
+        self.lineas_flujo = []
+        n_lineas = int(self.num_lineas.get())
+        radio = 0.3
+
+        puntos_iniciales = []
+        if n_lineas == 1:
+            puntos_iniciales = [[radio, 0, 0]]
+        else:
+            for i in range(n_lineas):
+                theta = 2 * math.pi * i / n_lineas
+                phi = math.acos(1 - 2 * (i + 0.5) / n_lineas) if n_lineas > 1 else 0
+
+                dx = radio * math.sin(phi) * math.cos(theta)
+                dy = radio * math.sin(phi) * math.sin(theta)
+                dz = radio * math.cos(phi)
+
+                punto = [
+                    self.carga_seleccionada.posicion[0] + dx,
+                    self.carga_seleccionada.posicion[1] + dy,
+                    self.carga_seleccionada.posicion[2] + dz
+                ]
+                puntos_iniciales.append(punto)
+
+        _, n_pasos, paso = self.PARAMETROS_CALIDAD.get(self.calidad_grafica.get(), (10, 80, 0.05))
+
+        for punto_inicial in puntos_iniciales:
+            linea = self.calculador.calcular_linea_campo(
+                self.cargas, punto_inicial, self.carga_seleccionada,
+                n_pasos=n_pasos, paso=paso
+            )
+            if len(linea) > 5:
+                self.lineas_flujo.append(linea)
+
         self.actualizar_grafica()
-    
-    def toggle_campo(self):
-        """Activa/Desactiva la visualización del campo"""
-        self.mostrar_campo.set(not self.mostrar_campo.get())
-        self.actualizar_grafica()
-    
-    def toggle_etiquetas(self):
-        """Activa/Desactiva las etiquetas"""
-        self.mostrar_etiquetas.set(not self.mostrar_etiquetas.get())
-        self.actualizar_grafica()
-    
+
     def resetear_vista(self):
-        """Resetea la vista 3D"""
         self.ax1.view_init(elev=30, azim=45)
-        self.canvas.draw()
-    
-    def agregar_carga(self):
-        try:
-            carga = float(self.carga_entrada.get())
-            x = float(self.pos_x_entrada.get())
-            y = float(self.pos_y_entrada.get())
-            z = float(self.pos_z_entrada.get())
-            
-            nueva_carga = Carga(carga, x, y, z)
-            self.cargas.append(nueva_carga)
-            self.lista_cargas.insert(tk.END, f"{carga:.2e}  ({x:.2f}, {y:.2f}, {z:.2f})")
-            
-            self.calcular_todas_fuerzas()
-            self.actualizar_grafica()
-            self.actualizar_info()
-            
-            self.pos_x_entrada.set("0")
-            self.pos_y_entrada.set("0")
-            self.pos_z_entrada.set("0")
-            
-        except ValueError:
-            messagebox.showerror("Error", "Ingresa valores numéricos válidos")
-    
-    def cargar_archivo(self):
-        archivo = filedialog.askopenfilename(
-            title="Seleccionar archivo de cargas",
-            filetypes=[("Archivos de texto", "*.txt"), ("Todos los archivos", "*.*")]
-        )
-        
-        if not archivo:
-            return
-        
-        try:
-            with open(archivo, 'r') as f:
-                lineas = f.readlines()
-            
-            for linea in lineas:
-                linea = linea.strip()
-                if linea and not linea.startswith('#'):
-                    partes = linea.split()
-                    if len(partes) >= 4:
-                        carga = float(partes[0])
-                        x = float(partes[1])
-                        y = float(partes[2])
-                        z = float(partes[3])
-                        
-                        nueva_carga = Carga(carga, x, y, z)
-                        self.cargas.append(nueva_carga)
-                        self.lista_cargas.insert(tk.END, f"{carga:.2e}  ({x:.2f}, {y:.2f}, {z:.2f})")
-            
-            self.calcular_todas_fuerzas()
-            self.actualizar_grafica()
-            self.actualizar_info()
-            messagebox.showinfo("Éxito", "Cargas cargadas correctamente")
-            
-        except Exception as e:
-            messagebox.showerror("Error", f"Error al cargar archivo: {e}")
-    
-    def ingresar_multiple(self):
-        ventana = tk.Toplevel(self.root)
-        ventana.title("Ingresar Múltiples Cargas")
-        ventana.geometry("500x450")
-        ventana.configure(bg='#1a1a2e')
-        
-        ttk.Label(ventana, text="Ingresa las cargas (formato: carga x y z)", 
-                 font=('Arial', 10)).pack(pady=10)
-        ttk.Label(ventana, text="Cada carga en una línea", 
-                 font=('Arial', 9), foreground='gray').pack()
-        
-        text_frame = ttk.Frame(ventana)
-        text_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
-        
-        scroll = ttk.Scrollbar(text_frame)
-        scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        
-        texto = tk.Text(text_frame, yscrollcommand=scroll.set, 
-                       font=('Courier', 10), bg='#2d2d44', fg='white', height=15)
-        texto.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        scroll.config(command=texto.yview)
-        
-        ejemplo = """# Ejemplo de cargas
-3e-6 0 0 0
--2e-6 2 0 0
-1e-6 0 2 0
--1e-6 0 0 2"""
-        texto.insert('1.0', ejemplo)
-        
-        def procesar():
-            contenido = texto.get('1.0', tk.END)
-            lineas = contenido.strip().split('\n')
-            
-            for linea in lineas:
-                linea = linea.strip()
-                if linea and not linea.startswith('#'):
-                    partes = linea.split()
-                    if len(partes) >= 4:
-                        try:
-                            carga = float(partes[0])
-                            x = float(partes[1])
-                            y = float(partes[2])
-                            z = float(partes[3])
-                            
-                            nueva_carga = Carga(carga, x, y, z)
-                            self.cargas.append(nueva_carga)
-                            self.lista_cargas.insert(tk.END, f"{carga:.2e}  ({x:.2f}, {y:.2f}, {z:.2f})")
-                        except:
-                            pass
-            
-            self.calcular_todas_fuerzas()
-            self.actualizar_grafica()
-            self.actualizar_info()
-            ventana.destroy()
-            messagebox.showinfo("Éxito", "Cargas agregadas correctamente")
-        
-        ttk.Button(ventana, text="Agregar Cargas", command=procesar).pack(pady=10)
-    
-    def eliminar_carga(self):
-        seleccion = self.lista_cargas.curselection()
-        if seleccion:
-            indice = seleccion[0]
-            self.lista_cargas.delete(indice)
-            del self.cargas[indice]
-            self.calcular_todas_fuerzas()
-            self.actualizar_grafica()
-            self.actualizar_info()
-    
-    def limpiar_todo(self):
-        if messagebox.askyesno("Confirmar", "¿Eliminar todas las cargas?"):
-            self.cargas.clear()
-            self.lista_cargas.delete(0, tk.END)
-            self.actualizar_grafica()
-            self.actualizar_info()
-    
-    def calcular_todas_fuerzas(self):
-        for i in range(len(self.cargas)):
-            self.calculador.calcular_fuerza_total(self.cargas, i)
-    
-    def calcular_fuerzas(self):
-        if len(self.cargas) < 2:
-            messagebox.showwarning("Advertencia", "Se necesitan al menos 2 cargas")
-            return
-        
-        self.calcular_todas_fuerzas()
-        
-        info = "=== FUERZAS ENTRE CARGAS ===\n\n"
-        for i, carga in enumerate(self.cargas):
-            fuerza = carga.fuerza
-            magnitud = math.sqrt(sum(f**2 for f in fuerza))
-            info += f"Carga {i+1} ({carga.carga:.2e} C):\n"
-            if magnitud < 1e-10:
-                info += "  Fuerza neta ≈ 0 N\n"
-            else:
-                info += f"  F = ({fuerza[0]:.3e}, {fuerza[1]:.3e}, {fuerza[2]:.3e}) N\n"
-                info += f"  |F| = {magnitud:.3e} N\n"
-            info += "\n"
-        
-        self.info_text.delete(1.0, tk.END)
-        self.info_text.insert(1.0, info)
-        self.actualizar_grafica()
-    
-    def calcular_campo(self):
-        if not self.cargas:
-            messagebox.showwarning("Advertencia", "No hay cargas para calcular el campo")
-            return
-        
-        ventana = tk.Toplevel(self.root)
-        ventana.title("Calcular Campo Eléctrico")
-        ventana.geometry("350x280")
-        ventana.configure(bg='#1a1a2e')
-        
-        ttk.Label(ventana, text="Calcular campo en un punto", 
-                 font=('Arial', 10)).pack(pady=10)
-        
-        frame = ttk.Frame(ventana)
-        frame.pack(pady=10)
-        
-        ttk.Label(frame, text="X:").grid(row=0, column=0, padx=5)
-        x_var = tk.StringVar(value="0")
-        ttk.Entry(frame, textvariable=x_var, width=10).grid(row=0, column=1)
-        
-        ttk.Label(frame, text="Y:").grid(row=1, column=0, padx=5)
-        y_var = tk.StringVar(value="0")
-        ttk.Entry(frame, textvariable=y_var, width=10).grid(row=1, column=1)
-        
-        ttk.Label(frame, text="Z:").grid(row=2, column=0, padx=5)
-        z_var = tk.StringVar(value="0")
-        ttk.Entry(frame, textvariable=z_var, width=10).grid(row=2, column=1)
-        
-        def calcular():
-            try:
-                punto = [float(x_var.get()), float(y_var.get()), float(z_var.get())]
-                campo = self.calculador.calcular_campo_electrico(self.cargas, punto)
-                magnitud = math.sqrt(sum(c**2 for c in campo))
-                
-                info = f"=== CAMPO ELÉCTRICO ===\n\n"
-                info += f"Punto: ({punto[0]:.2f}, {punto[1]:.2f}, {punto[2]:.2f}) m\n\n"
-                info += f"E = ({campo[0]:.3e}, {campo[1]:.3e}, {campo[2]:.3e}) N/C\n"
-                info += f"|E| = {magnitud:.3e} N/C\n"
-                
-                self.info_text.delete(1.0, tk.END)
-                self.info_text.insert(1.0, info)
-                ventana.destroy()
-                
-            except ValueError:
-                messagebox.showerror("Error", "Ingresa valores numéricos válidos")
-        
-        ttk.Button(ventana, text="Calcular", command=calcular).pack(pady=10)
-    
-    def dibujar_vector(self, ax, origen, vector, color, escala=1.0, label=None, alpha=0.9):
-        """Dibuja un vector con flecha en 3D de forma visible"""
-        x, y, z = origen
-        u, v, w = vector
-        
-        magnitud = math.sqrt(u**2 + v**2 + w**2)
-        if magnitud < 1e-10:
-            return
-        
-        # Escala el vector para que sea visible
-        escala_final = escala * 0.3 / (magnitud + 1e-10)
-        if magnitud > 1000:
-            escala_final = 0.3 / (magnitud + 1e-10)
-        
-        u_final = u * escala_final
-        v_final = v * escala_final
-        w_final = w * escala_final
-        
-        # Dibujar la flecha
-        ax.quiver(x, y, z, u_final, v_final, w_final, 
-                 color=color, arrow_length_ratio=0.3, 
-                 linewidth=3, alpha=alpha, zorder=20)
-        
-        # Agregar texto con la magnitud si está activado
-        if self.mostrar_etiquetas.get() and magnitud > 1e-10:
-            ax.text(x + u_final*1.3, y + v_final*1.3, z + w_final*1.3,
-                   f'{magnitud:.2e}', fontsize=7, color=color, 
-                   bbox=dict(boxstyle='round,pad=0.2', facecolor='white', alpha=0.8),
-                   zorder=25)
-    
-    def actualizar_grafica(self, *args):
-        """Actualiza todas las gráficas con vectores visibles"""
-        # Limpiar gráficas
-        self.ax1.clear()
-        self.ax2.clear()
-        self.ax3.clear()
-        
-        # Configurar fondo oscuro
-        self.ax1.set_facecolor('#1a1a2e')
-        self.ax2.set_facecolor('#1a1a2e')
-        self.ax3.set_facecolor('#1a1a2e')
-        
-        if not self.cargas:
-            self.ax1.set_title('Visualización 3D', fontsize=12, fontweight='bold', color='white')
-            self.ax1.set_xlabel('X (m)', color='white')
-            self.ax1.set_ylabel('Y (m)', color='white')
-            self.ax1.set_zlabel('Z (m)', color='white')
-            self.ax1.tick_params(colors='white')
-            self.ax1.text(0, 0, 0, 'No hay cargas', ha='center', color='white')
-            
-            self.ax2.set_title('Magnitud de Fuerzas', fontsize=11, fontweight='bold', color='white')
-            self.ax2.set_xlabel('Carga #', color='white')
-            self.ax2.set_ylabel('|F| (N)', color='white')
-            self.ax2.tick_params(colors='white')
-            self.ax2.text(0.5, 0.5, 'No hay cargas', ha='center', 
-                         transform=self.ax2.transAxes, color='white')
-            
-            self.ax3.set_title('Energía Potencial', fontsize=11, fontweight='bold', color='white')
-            self.ax3.set_xlabel('Carga #', color='white')
-            self.ax3.set_ylabel('Energía (J)', color='white')
-            self.ax3.tick_params(colors='white')
-            self.ax3.text(0.5, 0.5, 'No hay cargas', ha='center', 
-                         transform=self.ax3.transAxes, color='white')
-            
-            self.canvas.draw()
-            return
-        
-        # Extraer datos
-        x = [c.posicion[0] for c in self.cargas]
-        y = [c.posicion[1] for c in self.cargas]
-        z = [c.posicion[2] for c in self.cargas]
-        cargas = [c.carga for c in self.cargas]
-        
-        # Colores según signo
-        colores = ['#ff4444' if c < 0 else '#4444ff' for c in cargas]
-        tamaños = [abs(c) * 300 + 200 for c in cargas]
-        
-        # ===== GRÁFICA 3D =====
-        
-        # Dibujar cargas
-        self.ax1.scatter(x, y, z, c=colores, s=tamaños, alpha=0.9, 
-                        edgecolors='white', linewidth=2, zorder=10)
-        
-        # Etiquetas de cargas
-        for i, carga in enumerate(cargas):
-            if self.mostrar_etiquetas.get():
-                self.ax1.text(x[i], y[i], z[i], f'{carga:.2e}', fontsize=9, 
-                             color='white', 
-                             bbox=dict(boxstyle='round,pad=0.3', facecolor='#2d2d44', alpha=0.9),
-                             zorder=11)
-        
-        # ===== VECTORES DE FUERZA (verdes) =====
-        if self.mostrar_fuerzas.get() and len(self.cargas) >= 2:
-            self.calcular_todas_fuerzas()
-            
-            for i, carga in enumerate(self.cargas):
-                fuerza = carga.fuerza
-                magnitud = math.sqrt(sum(f**2 for f in fuerza))
-                
-                if magnitud > 1e-10:
-                    self.dibujar_vector(
-                        self.ax1, 
-                        [x[i], y[i], z[i]], 
-                        fuerza, 
-                        color='#00ff44',
-                        escala=self.escala_fuerzas.get(),
-                        alpha=0.9
-                    )
-        
-        # ===== CAMPO ELÉCTRICO (naranja) =====
-        if self.mostrar_campo.get() and len(self.cargas) >= 1:
-            # Crear puntos alrededor de las cargas
-            puntos_campo = []
-            for xi in np.linspace(-4, 4, 8):
-                for yi in np.linspace(-4, 4, 8):
-                    punto = [xi, yi, 0]
-                    # Verificar que no esté sobre una carga
-                    cerca = False
-                    for carga in self.cargas:
-                        r = [punto[i] - carga.posicion[i] for i in range(3)]
-                        if math.sqrt(sum(d**2 for d in r)) < 0.3:
-                            cerca = True
-                            break
-                    if not cerca:
-                        puntos_campo.append(punto)
-            
-            for punto in puntos_campo:
-                campo = self.calculador.calcular_campo_electrico(self.cargas, punto)
-                magnitud = math.sqrt(sum(c**2 for c in campo))
-                
-                if magnitud > 1e-10:
-                    self.dibujar_vector(
-                        self.ax1,
-                        punto,
-                        campo,
-                        color='#ff8800',
-                        escala=self.escala_campo.get(),
-                        alpha=0.6
-                    )
-        
-        # Configurar gráfica 3D
-        self.ax1.set_title('Cargas, Fuerzas (verde) y Campo (naranja)', 
-                          fontsize=12, fontweight='bold', color='white')
-        self.ax1.set_xlabel('X (m)', color='white')
-        self.ax1.set_ylabel('Y (m)', color='white')
-        self.ax1.set_zlabel('Z (m)', color='white')
-        self.ax1.tick_params(colors='white')
-        
-        # Ajustar límites
+
         if self.cargas:
             margen = 2.5
             x_min = min(c.posicion[0] for c in self.cargas) - margen
@@ -661,85 +533,447 @@ class SimuladorCargasGUI:
             y_max = max(c.posicion[1] for c in self.cargas) + margen
             z_min = min(c.posicion[2] for c in self.cargas) - margen
             z_max = max(c.posicion[2] for c in self.cargas) + margen
-            
+
             self.ax1.set_xlim([x_min, x_max])
             self.ax1.set_ylim([y_min, y_max])
             self.ax1.set_zlim([z_min, z_max])
-        
-        # ===== GRÁFICA 2: Magnitud de fuerzas =====
+
+        self._autoescalar_vista = False
+        self.canvas.draw_idle()
+
+    def agregar_carga(self):
+        try:
+            carga = float(self.carga_entrada.get())
+            x = float(self.pos_x_entrada.get())
+            y = float(self.pos_y_entrada.get())
+            z = float(self.pos_z_entrada.get())
+
+            if carga == 0:
+                messagebox.showerror("Error", "La carga no puede ser 0 C")
+                return
+
+            nueva_carga = Carga(carga, x, y, z)
+            self.cargas.append(nueva_carga)
+            self.lista_cargas.insert(tk.END, f"{carga:.2e}  ({x:.2f}, {y:.2f}, {z:.2f})")
+
+            self.calculador.limpiar_cache()
+            self.calcular_todas_fuerzas()
+            self.actualizar_lista_selector(seleccionar_ultima=True)
+            self.generar_lineas_flujo()
+            self._autoescalar_vista = True
+            self.actualizar_grafica()
+            self.actualizar_info()
+
+            self.pos_x_entrada.set("0")
+            self.pos_y_entrada.set("0")
+            self.pos_z_entrada.set("0")
+
+        except ValueError:
+            messagebox.showerror("Error", "Ingresa valores numéricos válidos")
+
+    def cargar_archivo(self):
+        archivo = filedialog.askopenfilename(
+            title="Seleccionar archivo de cargas",
+            filetypes=[("Archivos de texto", "*.txt"), ("Todos los archivos", "*.*")]
+        )
+
+        if not archivo:
+            return
+
+        try:
+            with open(archivo, 'r') as f:
+                lineas = f.readlines()
+        except Exception as e:
+            messagebox.showerror("Error", f"No se pudo abrir el archivo: {e}")
+            return
+
+        cargadas = 0
+        omitidas = 0
+        for linea in lineas:
+            linea = linea.strip()
+            if not linea or linea.startswith('#'):
+                continue
+
+            partes = linea.split()
+            if len(partes) < 4:
+                omitidas += 1
+                continue
+
+            try:
+                carga = float(partes[0])
+                x = float(partes[1])
+                y = float(partes[2])
+                z = float(partes[3])
+            except ValueError:
+                omitidas += 1
+                continue
+
+            if carga == 0:
+                omitidas += 1
+                continue
+
+            nueva_carga = Carga(carga, x, y, z)
+            self.cargas.append(nueva_carga)
+            self.lista_cargas.insert(tk.END, f"{carga:.2e}  ({x:.2f}, {y:.2f}, {z:.2f})")
+            cargadas += 1
+
+        self.calculador.limpiar_cache()
         self.calcular_todas_fuerzas()
-        magnitudes = [math.sqrt(sum(f**2 for f in c.fuerza)) for c in self.cargas]
-        
-        indices = list(range(1, len(self.cargas) + 1))
-        bars = self.ax2.bar(indices, magnitudes, color='#00ff44', alpha=0.7)
-        
-        for i, bar in enumerate(bars):
-            height = bar.get_height()
-            if height > 0:
-                self.ax2.text(bar.get_x() + bar.get_width()/2., height,
-                             f'{height:.2e}', ha='center', va='bottom', 
-                             fontsize=8, color='white')
-        
-        self.ax2.set_title('Magnitud de Fuerzas sobre cada carga', 
-                          fontsize=11, fontweight='bold', color='white')
-        self.ax2.set_xlabel('Carga #', color='white')
-        self.ax2.set_ylabel('|F| (N)', color='white')
-        self.ax2.tick_params(colors='white')
-        self.ax2.grid(True, alpha=0.2, color='white')
-        
-        # ===== GRÁFICA 3: Energía potencial =====
-        energias = []
+        self.actualizar_lista_selector()
+        self.generar_lineas_flujo()
+        self._autoescalar_vista = True
+        self.actualizar_grafica()
+        self.actualizar_info()
+
+        if cargadas == 0:
+            messagebox.showwarning("Sin cambios", "No se encontró ninguna carga válida en el archivo")
+        elif omitidas:
+            messagebox.showwarning(
+                "Carga parcial",
+                f"{cargadas} cargas cargadas correctamente.\n{omitidas} líneas se omitieron por formato inválido."
+            )
+        else:
+            messagebox.showinfo("Éxito", f"{cargadas} cargas cargadas correctamente")
+
+    def eliminar_carga(self):
+        seleccion = self.lista_cargas.curselection()
+        if seleccion:
+            indice = seleccion[0]
+            self.lista_cargas.delete(indice)
+            del self.cargas[indice]
+            self.calculador.limpiar_cache()
+            self.calcular_todas_fuerzas()
+            self.actualizar_lista_selector()
+            self.generar_lineas_flujo()
+            self._autoescalar_vista = True
+            self.actualizar_grafica()
+            self.actualizar_info()
+
+    def limpiar_todo(self):
+        if messagebox.askyesno("Confirmar", "¿Eliminar todas las cargas?"):
+            self.cargas.clear()
+            self.lineas_flujo.clear()
+            self.lista_cargas.delete(0, tk.END)
+            self.calculador.limpiar_cache()
+            self.actualizar_lista_selector()
+            self._autoescalar_vista = True
+            self.actualizar_grafica()
+            self.actualizar_info()
+
+    def calcular_todas_fuerzas(self):
         for i in range(len(self.cargas)):
-            e_total = 0
-            q1 = self.cargas[i].carga
-            r1 = self.cargas[i].posicion
-            for j in range(len(self.cargas)):
-                if i != j:
-                    q2 = self.cargas[j].carga
-                    r2 = self.cargas[j].posicion
-                    r = math.sqrt(sum((r2[k] - r1[k])**2 for k in range(3)))
-                    if r > 1e-10:
-                        e_total += self.calculador.k_e * q1 * q2 / r
-            energias.append(e_total)
+            self.calculador.calcular_fuerza_total(self.cargas, i)
+
+    def calcular_fuerzas(self):
+        if len(self.cargas) < 2:
+            messagebox.showwarning("Advertencia", "Se necesitan al menos 2 cargas")
+            return
+
+        self.calcular_todas_fuerzas()
+
+        info = "=== FUERZAS EN 3D ===\n\n"
+        for i, carga in enumerate(self.cargas):
+            fuerza = carga.fuerza
+            magnitud = math.sqrt(sum(f**2 for f in fuerza))
+            info += f"Carga {i+1} ({carga.carga:.2e} C) en ({carga.posicion[0]:.2f}, {carga.posicion[1]:.2f}, {carga.posicion[2]:.2f}):\n"
+            if magnitud < 1e-10:
+                info += "  Fuerza neta ≈ 0 N\n"
+            else:
+                info += f"  F = ({fuerza[0]:.3e}, {fuerza[1]:.3e}, {fuerza[2]:.3e}) N\n"
+                info += f"  |F| = {magnitud:.3e} N\n"
+                # Mostrar dirección en términos de ángulos
+                if magnitud > 1e-10:
+                    ang_x = math.degrees(math.acos(fuerza[0]/magnitud))
+                    ang_y = math.degrees(math.acos(fuerza[1]/magnitud))
+                    ang_z = math.degrees(math.acos(fuerza[2]/magnitud))
+                    info += f"  Ángulos: ({ang_x:.1f}°, {ang_y:.1f}°, {ang_z:.1f}°)\n"
+            info += "\n"
+
+        self.info_text.delete(1.0, tk.END)
+        self.info_text.insert(1.0, info)
+        self.actualizar_grafica()
+
+    def calcular_campo(self):
+        if not self.cargas:
+            messagebox.showwarning("Advertencia", "No hay cargas para calcular el campo")
+            return
+
+        ventana = tk.Toplevel(self.root)
+        ventana.title("Calcular Campo Eléctrico 3D")
+        ventana.geometry("350x280")
+        ventana.configure(bg='#1a1a2e')
+
+        ttk.Label(ventana, text="Calcular campo en un punto 3D",
+                 font=('Arial', 10)).pack(pady=10)
+
+        frame = ttk.Frame(ventana)
+        frame.pack(pady=10)
+
+        ttk.Label(frame, text="X:").grid(row=0, column=0, padx=5)
+        x_var = tk.StringVar(value="0")
+        ttk.Entry(frame, textvariable=x_var, width=10).grid(row=0, column=1)
+
+        ttk.Label(frame, text="Y:").grid(row=1, column=0, padx=5)
+        y_var = tk.StringVar(value="0")
+        ttk.Entry(frame, textvariable=y_var, width=10).grid(row=1, column=1)
+
+        ttk.Label(frame, text="Z:").grid(row=2, column=0, padx=5)
+        z_var = tk.StringVar(value="0")
+        ttk.Entry(frame, textvariable=z_var, width=10).grid(row=2, column=1)
+
+        def calcular():
+            try:
+                punto = [float(x_var.get()), float(y_var.get()), float(z_var.get())]
+                campo = self.calculador.calcular_campo_electrico(self.cargas, punto)
+                magnitud = math.sqrt(sum(c**2 for c in campo))
+
+                info = f"=== CAMPO ELÉCTRICO 3D ===\n\n"
+                info += f"Punto: ({punto[0]:.2f}, {punto[1]:.2f}, {punto[2]:.2f}) m\n\n"
+                info += f"E = ({campo[0]:.3e}, {campo[1]:.3e}, {campo[2]:.3e}) N/C\n"
+                info += f"|E| = {magnitud:.3e} N/C\n"
+                if magnitud > 1e-10:
+                    ang_x = math.degrees(math.acos(campo[0]/magnitud))
+                    ang_y = math.degrees(math.acos(campo[1]/magnitud))
+                    ang_z = math.degrees(math.acos(campo[2]/magnitud))
+                    info += f"Dirección: ({ang_x:.1f}°, {ang_y:.1f}°, {ang_z:.1f}°)"
+
+                self.info_text.delete(1.0, tk.END)
+                self.info_text.insert(1.0, info)
+                ventana.destroy()
+
+            except ValueError:
+                messagebox.showerror("Error", "Ingresa valores numéricos válidos")
+
+        ttk.Button(ventana, text="Calcular", command=calcular).pack(pady=10)
+
+    def dibujar_vector_animado(self, ax, origen, vector, color, escala=1.0, alpha=0.9, tiempo=0):
+        x, y, z = origen
+        u, v, w = vector
+
+        magnitud = math.sqrt(u**2 + v**2 + w**2)
+        if magnitud < 1e-10:
+            return
+
+        if self.animacion_activa.get():
+            pulso = 0.7 + 0.3 * math.sin(tiempo * self.velocidad_animacion.get() + sum(origen))
+            escala_final = escala * pulso * 0.3 / (magnitud + 1e-10)
+        else:
+            escala_final = escala * 0.3 / (magnitud + 1e-10)
+
+        if magnitud > 1000:
+            escala_final = 0.3 / (magnitud + 1e-10)
+
+        u_final = u * escala_final
+        v_final = v * escala_final
+        w_final = w * escala_final
+
+        ax.quiver(x, y, z, u_final, v_final, w_final,
+                 color=color, arrow_length_ratio=0.3,
+                 linewidth=2, alpha=alpha, zorder=20)
+
+    def animar(self):
+        self.frame_count += 1
+
+        if self.animacion_activa.get() and self.frame_count % 2 == 0:
+            self.actualizar_grafica()
+
+        self.root.after(30, self.animar)
+
+    def actualizar_grafica(self, *args):
+        # Guardar vista previa
+        try:
+            vista_previa = (
+                self.ax1.get_xlim(), self.ax1.get_ylim(), self.ax1.get_zlim(),
+                self.ax1.elev, self.ax1.azim
+            )
+        except Exception:
+            vista_previa = None
+
+        self.ax1.clear()
+        self.ax1.set_facecolor('#1a1a2e')
+
+        if not self.cargas:
+            self.ax1.set_title('Visualización 3D', fontsize=14, fontweight='bold', color='white')
+            self.ax1.set_xlabel('X (m)', color='white')
+            self.ax1.set_ylabel('Y (m)', color='white')
+            self.ax1.set_zlabel('Z (m)', color='white')
+            self.ax1.tick_params(colors='white')
+            self.ax1.text(0, 0, 0, 'No hay cargas', ha='center', color='white', fontsize=12)
+            self.canvas.draw_idle()
+            return
+
+        tiempo = time.time()
+
+        x = [c.posicion[0] for c in self.cargas]
+        y = [c.posicion[1] for c in self.cargas]
+        z = [c.posicion[2] for c in self.cargas]
+        cargas = [c.carga for c in self.cargas]
+
+        colores = ['#ff4444' if c < 0 else '#4444ff' for c in cargas]
+        tamaños = [abs(c) * 200 + 150 for c in cargas]
+
+        self.ax1.scatter(x, y, z, c=colores, s=tamaños, alpha=0.9,
+                        edgecolors='white', linewidth=1.5, zorder=10)
+
+        if self.carga_seleccionada is not None and self.carga_seleccionada in self.cargas:
+            idx = self.cargas.index(self.carga_seleccionada)
+            self.ax1.scatter([x[idx]], [y[idx]], [z[idx]],
+                           s=tamaños[idx] * 1.3, c='yellow', alpha=0.3,
+                           edgecolors='yellow', linewidth=2, zorder=5)
+
+        if self.mostrar_etiquetas.get():
+            for i, carga in enumerate(cargas):
+                self.ax1.text(x[i], y[i], z[i], f'{carga:.2e}', fontsize=8,
+                             color='white',
+                             bbox=dict(boxstyle='round,pad=0.2', facecolor='#2d2d44', alpha=0.8),
+                             zorder=11)
+
+        if self.mostrar_lineas_flujo.get() and self.lineas_flujo:
+            for linea in self.lineas_flujo:
+                lx = [p[0] for p in linea]
+                ly = [p[1] for p in linea]
+                lz = [p[2] for p in linea]
+
+                if self.animacion_activa.get():
+                    alpha = 0.6 + 0.2 * (0.7 + 0.3 * math.sin(tiempo * self.velocidad_animacion.get()))
+                else:
+                    alpha = 0.8
+
+                self.ax1.plot(lx, ly, lz, color='#cc44ff', linewidth=2,
+                            alpha=alpha, zorder=15)
+
+        if self.mostrar_fuerzas.get() and len(self.cargas) >= 2:
+            self.calcular_todas_fuerzas()
+
+            for i, carga in enumerate(self.cargas):
+                fuerza = carga.fuerza
+                magnitud = math.sqrt(sum(f**2 for f in fuerza))
+
+                if magnitud > 1e-10:
+                    self.dibujar_vector_animado(
+                        self.ax1,
+                        [x[i], y[i], z[i]],
+                        fuerza,
+                        color='#00ff44',
+                        escala=self.escala_fuerzas.get(),
+                        alpha=0.7,
+                        tiempo=tiempo
+                    )
+
+        # CAMPO ELÉCTRICO EN 3D - MODIFICACIÓN PRINCIPAL
+        if self.mostrar_campo.get() and len(self.cargas) >= 1:
+            # Generar puntos en una malla 3D completa
+            puntos_campo = []
+            
+            # Obtener los límites de la escena
+            x_min = min(c.posicion[0] for c in self.cargas)
+            x_max = max(c.posicion[0] for c in self.cargas)
+            y_min = min(c.posicion[1] for c in self.cargas)
+            y_max = max(c.posicion[1] for c in self.cargas)
+            z_min = min(c.posicion[2] for c in self.cargas)
+            z_max = max(c.posicion[2] for c in self.cargas)
+            
+            # Añadir margen
+            margen = 1.5
+            x_min -= margen
+            x_max += margen
+            y_min -= margen
+            y_max += margen
+            z_min -= margen
+            z_max += margen
+            
+            # Crear malla 3D con densidad ajustable
+            n_puntos = self.densidad_campo.get()
+            for xi in np.linspace(x_min, x_max, n_puntos):
+                for yi in np.linspace(y_min, y_max, n_puntos):
+                    for zi in np.linspace(z_min, z_max, n_puntos):
+                        punto = [xi, yi, zi]
+                        
+                        # Verificar si el punto está cerca de alguna carga
+                        cerca = False
+                        for carga in self.cargas:
+                            r = [punto[i] - carga.posicion[i] for i in range(3)]
+                            if math.sqrt(sum(d**2 for d in r)) < 0.5:
+                                cerca = True
+                                break
+                        if not cerca:
+                            puntos_campo.append(punto)
+            
+            # Limitar el número de puntos para rendimiento
+            max_puntos = 300
+            if len(puntos_campo) > max_puntos:
+                puntos_campo = random.sample(puntos_campo, max_puntos)
+            
+            for punto in puntos_campo:
+                campo = self.calculador.calcular_campo_electrico(self.cargas, punto)
+                magnitud = math.sqrt(sum(c**2 for c in campo))
+                
+                if magnitud > 1e-10:
+                    self.dibujar_vector_animado(
+                        self.ax1,
+                        punto,
+                        campo,
+                        color='#ff8800',
+                        escala=self.escala_campo.get(),
+                        alpha=0.3,
+                        tiempo=tiempo
+                    )
+
+        self.ax1.set_title('Líneas de Flujo (morado) desde carga seleccionada (amarillo)',
+                          fontsize=14, fontweight='bold', color='white', pad=20)
+        self.ax1.set_xlabel('X (m)', color='white', fontsize=11)
+        self.ax1.set_ylabel('Y (m)', color='white', fontsize=11)
+        self.ax1.set_zlabel('Z (m)', color='white', fontsize=11)
+        self.ax1.tick_params(colors='white', labelsize=10)
+
+        # Restaurar o ajustar vista
+        if self._autoescalar_vista or vista_previa is None:
+            margen = 2.5
+            x_min = min(c.posicion[0] for c in self.cargas) - margen
+            x_max = max(c.posicion[0] for c in self.cargas) + margen
+            y_min = min(c.posicion[1] for c in self.cargas) - margen
+            y_max = max(c.posicion[1] for c in self.cargas) + margen
+            z_min = min(c.posicion[2] for c in self.cargas) - margen
+            z_max = max(c.posicion[2] for c in self.cargas) + margen
+
+            self.ax1.set_xlim([x_min, x_max])
+            self.ax1.set_ylim([y_min, y_max])
+            self.ax1.set_zlim([z_min, z_max])
+            self._autoescalar_vista = False
+        else:
+            xlim_prev, ylim_prev, zlim_prev, elev_prev, azim_prev = vista_previa
+            self.ax1.set_xlim(xlim_prev)
+            self.ax1.set_ylim(ylim_prev)
+            self.ax1.set_zlim(zlim_prev)
+            self.ax1.view_init(elev=elev_prev, azim=azim_prev)
+
+        from matplotlib.patches import Patch
+        legend_elements = [
+            Patch(facecolor='#4444ff', alpha=0.8, label='Carga positiva'),
+            Patch(facecolor='#ff4444', alpha=0.8, label='Carga negativa'),
+            Patch(facecolor='#cc44ff', alpha=0.8, label='Líneas de flujo'),
+            Patch(facecolor='#ff8800', alpha=0.8, label='Campo eléctrico 3D')
+        ]
+        if self.mostrar_fuerzas.get():
+            legend_elements.append(Patch(facecolor='#00ff44', alpha=0.8, label='Fuerzas 3D'))
         
-        colores_energia = ['#00ff44' if e > 0 else '#ff4444' for e in energias]
-        bars_e = self.ax3.bar(indices, energias, color=colores_energia, alpha=0.7)
-        
-        for i, bar in enumerate(bars_e):
-            height = bar.get_height()
-            self.ax3.text(bar.get_x() + bar.get_width()/2., height,
-                         f'{height:.2e}', ha='center', 
-                         va='bottom' if height > 0 else 'top', 
-                         fontsize=8, color='white')
-        
-        self.ax3.set_title('Energía Potencial del Sistema', 
-                          fontsize=11, fontweight='bold', color='white')
-        self.ax3.set_xlabel('Carga #', color='white')
-        self.ax3.set_ylabel('Energía (J)', color='white')
-        self.ax3.tick_params(colors='white')
-        self.ax3.grid(True, alpha=0.2, color='white')
-        
+        self.ax1.legend(handles=legend_elements, loc='upper right',
+                        fontsize=9, facecolor='#1a1a2e', edgecolor='white')
+
         self.fig.tight_layout()
-        self.canvas.draw()
-    
+        self.canvas.draw_idle()
+
     def actualizar_info(self):
-        info = f"Total de cargas: {len(self.cargas)}\n\n"
-        
+        info = f"Total: {len(self.cargas)} cargas\n"
+
         if self.cargas:
             cargas_pos = sum(1 for c in self.cargas if c.carga > 0)
             cargas_neg = sum(1 for c in self.cargas if c.carga < 0)
-            info += f"Positivas: {cargas_pos}\n"
-            info += f"Negativas: {cargas_neg}\n\n"
-            
-            carga_total = sum(c.carga for c in self.cargas)
-            info += f"Carga total: {carga_total:.2e} C\n"
-            
-            if len(self.cargas) > 0:
-                x_prom = sum(c.posicion[0] for c in self.cargas) / len(self.cargas)
-                y_prom = sum(c.posicion[1] for c in self.cargas) / len(self.cargas)
-                z_prom = sum(c.posicion[2] for c in self.cargas) / len(self.cargas)
-                info += f"Centro: ({x_prom:.2f}, {y_prom:.2f}, {z_prom:.2f}) m"
-        
+            info += f"Pos: {cargas_pos}  Neg: {cargas_neg}\n"
+
+            if self.carga_seleccionada is not None:
+                info += f"\nOrigen: {self.carga_seleccionada.carga:.2e} C"
+
         self.info_text.delete(1.0, tk.END)
         self.info_text.insert(1.0, info)
 
